@@ -28,7 +28,13 @@ CLASS_NAMES_PATH = os.path.join(os.path.dirname(__file__), "..", "model", "class
 IMG_SIZE = (224, 224)
 
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
-LOW_CONFIDENCE_THRESHOLD = 60  # percent
+
+# The yellow "AI is not very sure about this result" box is switched OFF.
+# Set this to True if you ever want it back.
+SHOW_LOW_CONFIDENCE_WARNING = False
+LOW_CONFIDENCE_THRESHOLD = 60   # percent: warn if confidence is below this
+CROP_MISMATCH_THRESHOLD = 5     # percent: warn if the model thinks the photo is
+                                # probably NOT the crop the farmer selected
 
 BG_IMAGE_PATH = os.path.join(os.path.dirname(__file__), "assets", "farmer_bg.jpg")
 
@@ -256,6 +262,18 @@ def load_model_and_classes():
 
 
 def predict_disease(image: Image.Image, model, class_names, selected_crop: str = None):
+    """Returns (class_name, confidence_percent, crop_match_percent).
+
+    - confidence_percent: how sure the model is, among the classes that were
+      allowed. When a crop is selected, the probabilities of that crop's
+      classes are re-scaled to add up to 100% (this fixes the old "0.0%"
+      problem, which happened because the raw probabilities of the selected
+      crop's classes were tiny and were never re-scaled).
+    - crop_match_percent: how much of the model's raw probability fell on the
+      selected crop's classes. A very low value means the model thinks the
+      photo is probably a DIFFERENT crop than the one the farmer selected.
+      100 when no crop is selected.
+    """
     img = image.convert("RGB").resize(IMG_SIZE)
     arr = np.array(img)
     arr = np.expand_dims(arr, axis=0)
@@ -268,13 +286,23 @@ def predict_disease(image: Image.Image, model, class_names, selected_crop: str =
             if any(kw in name.lower() for kw in keywords)
         ]
         if allowed_idx:
-            best_idx = max(allowed_idx, key=lambda i: preds[i])
-            confidence = float(preds[best_idx]) * 100
-            return class_names[best_idx], confidence
+            sub = preds[allowed_idx]
+            total = float(sub.sum())
+            crop_match = total * 100
+            if total > 1e-9:
+                probs = sub / total
+            else:  # model gives (almost) no weight to this crop at all
+                probs = np.full(len(allowed_idx), 1.0 / len(allowed_idx))
+            local_best = int(np.argmax(probs))
+            return (
+                class_names[allowed_idx[local_best]],
+                float(probs[local_best]) * 100,
+                crop_match,
+            )
 
     top_idx = int(np.argmax(preds))
     confidence = float(preds[top_idx]) * 100
-    return class_names[top_idx], confidence
+    return class_names[top_idx], confidence, 100.0
 
 
 def get_groq_client():
@@ -289,6 +317,7 @@ def get_groq_client():
     if not api_key:
         return None
     return Groq(api_key=api_key)
+
 
 def get_groq_response(user_message: str, disease_context: str, history: list, lang: str):
     t = TEXT[lang]
@@ -315,6 +344,10 @@ def get_groq_response(user_message: str, disease_context: str, history: list, la
         "Keep answers short, practical, and easy to understand - avoid jargon. "
         "Do not give exact pesticide doses; tell the farmer to confirm dose and "
         "timing with a local agricultural expert or Krishi Vigyan Kendra. "
+        "Never invent phone numbers, website links, subsidy percentages or "
+        "scheme rules. Mention a government scheme by name only if you are sure "
+        "it exists, and tell the farmer to verify details at the nearest "
+        "Krishi Vigyan Kendra or District Agriculture Office. "
         f"\n\nContext: The farmer's crop was just diagnosed with: {disease_context}"
     )
 
@@ -389,7 +422,8 @@ def generate_explanation(label: str, info: dict, confidence: float, lang: str):
         '  "symptoms": list of 3-4 short points on what the farmer can see on the '
         "leaf/plant (if the plant is healthy, list signs of a healthy plant),\n"
         '  "cause": 1-2 short sentences on why it happens,\n'
-        '  "treatment_steps": list of 4-5 short, practical, numbered-style steps '
+        '  "treatment_steps": list of 4-5 short, practical steps WITHOUT any '
+        "numbering or bullet characters at the start "
         "(if healthy, give care tips instead),\n"
         '  "prevention": list of 3-4 short points to avoid it in future,\n'
         '  "expert_note": 1-2 sentences telling the farmer to confirm medicine, '
@@ -449,6 +483,12 @@ def render_list(items):
         items = [items]
     for item in items or []:
         st.markdown(f"- {item}")
+
+
+def strip_leading_number(text: str) -> str:
+    """Remove a leading '1.', '2)', '३.' etc. so the app's own numbering is not
+    shown twice (the AI sometimes adds numbers itself)."""
+    return re.sub(r"^\s*(?:\d+|[०-९]+)\s*[\.\)\-:]\s*", "", str(text))
 
 
 # ---------------------------------------------------------------------------
@@ -511,12 +551,15 @@ if uploaded_file is not None:
     if st.button(t["diagnose_btn"], type="primary"):
         with st.spinner(t["analyzing"]):
             model, class_names = load_model_and_classes()
-            raw_label, confidence = predict_disease(image, model, class_names, selected_crop)
+            raw_label, confidence, crop_match = predict_disease(
+                image, model, class_names, selected_crop
+            )
             info = get_treatment(raw_label)
             st.session_state.diagnosis = {
                 "raw_label": raw_label,
                 "label": prettify_label(raw_label),
                 "confidence": confidence,
+                "crop_match": crop_match,
                 "info": info,
             }
             st.session_state.chat_history = []
@@ -543,7 +586,10 @@ if st.session_state.diagnosis:
     st.progress(min(d["confidence"] / 100, 1.0))
     st.caption(f"{t['confidence']}: {d['confidence']:.1f}%")
 
-    if d["confidence"] < LOW_CONFIDENCE_THRESHOLD:
+    if SHOW_LOW_CONFIDENCE_WARNING and (
+        d["confidence"] < LOW_CONFIDENCE_THRESHOLD
+        or d.get("crop_match", 100) < CROP_MISMATCH_THRESHOLD
+    ):
         st.warning(t["low_conf"])
 
     status_text = info.get("status_hi", info["status"]) if lang == "hi" else info["status"]
@@ -570,7 +616,7 @@ if st.session_state.diagnosis:
         if ex.get("treatment_steps"):
             st.markdown(f"**{t['steps']}**")
             for i, step in enumerate(ex["treatment_steps"], start=1):
-                st.markdown(f"{i}. {step}")
+                st.markdown(f"{i}. {strip_leading_number(step)}")
 
         if ex.get("prevention"):
             st.markdown(f"**{t['prevention']}**")
