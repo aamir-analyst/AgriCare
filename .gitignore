@@ -1,0 +1,13 @@
+venv/
+__pycache__/
+*.pyc
+.env
+.DS_Store
+
+# Large raw dataset - don't push to GitHub, only the trained model is needed
+data/raw/
+data/processed/
+
+# Old/unused model save formats - app only uses the .weights.h5 file
+model/crop_disease_model.h5
+model/crop_disease_model.keras
