@@ -33,8 +33,12 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 # Set this to True if you ever want it back.
 SHOW_LOW_CONFIDENCE_WARNING = False
 LOW_CONFIDENCE_THRESHOLD = 60   # percent: warn if confidence is below this
-CROP_MISMATCH_THRESHOLD = 5     # percent: warn if the model thinks the photo is
-                                # probably NOT the crop the farmer selected
+
+# Warn when the photo does not look like the crop the farmer selected
+# (e.g. a potato photo with "Wheat" selected). Keep this True.
+SHOW_CROP_MISMATCH_WARNING = True
+CROP_MISMATCH_THRESHOLD = 5     # percent: if the model puts less than this much
+                                # probability on the selected crop, it is a mismatch
 
 BG_IMAGE_PATH = os.path.join(os.path.dirname(__file__), "assets", "farmer_bg.jpg")
 
@@ -99,6 +103,12 @@ TEXT = {
             "⚠️ AI को इस नतीजे पर कम भरोसा है। कृपया साफ़ रोशनी में पत्ती की "
             "दूसरी फोटो लेकर दोबारा जाँचें, या किसी कृषि विशेषज्ञ को दिखाएँ।"
         ),
+        "crop_mismatch": (
+            "⚠️ यह फोटो {selected} की नहीं लगती — AI को यह {detected} जैसी लगती है। "
+            "नीचे का नतीजा भरोसेमंद नहीं है। कृपया जाँचें कि फ़सल सही चुनी है या नहीं, "
+            "या 'AI खुद पहचान ले' चुनकर दोबारा कोशिश करें।"
+        ),
+        "another_crop": "किसी दूसरी फ़सल",
         "status": "स्थिति",
         "about": "यह क्या है?",
         "symptoms": "पत्ती/पौधे में क्या दिखता है",
@@ -124,7 +134,7 @@ TEXT = {
     "en": {
         "caption": "AI-Powered Crop Disease Detection & Farmer Assistance System",
         "language": "भाषा / Language",
-        "crop_label": "Which crop is this? (optional, but improves accuracy a lot)",
+        "crop_label": "Which crop is this? (selecting it improves accuracy a lot)",
         "auto_detect": "Let AI detect automatically",
         "upload": "Upload a photo of the affected leaf",
         "uploaded_caption": "Uploaded leaf image",
@@ -137,6 +147,12 @@ TEXT = {
             "⚠️ The AI is not very sure about this result. Please take another "
             "photo in clear light and try again, or show the leaf to an agricultural expert."
         ),
+        "crop_mismatch": (
+            "⚠️ This photo does not look like {selected} — the AI thinks it looks more like "
+            "{detected}. The result below is not reliable. Please check that the right crop "
+            "is selected, or choose 'Let AI detect automatically' and try again."
+        ),
+        "another_crop": "another crop",
         "status": "Status",
         "about": "What is this?",
         "symptoms": "What you can see on the leaf/plant",
@@ -261,8 +277,21 @@ def load_model_and_classes():
     return model, class_names
 
 
+def crop_of_class(class_name: str):
+    """Which crop does a class name belong to? e.g. 'Potato Healthy' -> 'Potato'."""
+    lower = class_name.lower()
+    for crop, keywords in CROP_KEYWORDS.items():
+        if any(kw in lower for kw in keywords):
+            return crop
+    return None
+
+
 def predict_disease(image: Image.Image, model, class_names, selected_crop: str = None):
-    """Returns (class_name, confidence_percent, crop_match_percent).
+    """Returns (class_name, confidence_percent, crop_match_percent, model_top_class).
+
+    model_top_class is what the model itself thinks the photo is, ignoring the
+    crop the farmer selected. It is used to tell the farmer when the photo does
+    not look like the selected crop.
 
     - confidence_percent: how sure the model is, among the classes that were
       allowed. When a crop is selected, the probabilities of that crop's
@@ -278,6 +307,8 @@ def predict_disease(image: Image.Image, model, class_names, selected_crop: str =
     arr = np.array(img)
     arr = np.expand_dims(arr, axis=0)
     preds = model.predict(arr, verbose=0)[0]
+    top_idx = int(np.argmax(preds))
+    top_class = class_names[top_idx]
 
     if selected_crop and selected_crop in CROP_KEYWORDS:
         keywords = CROP_KEYWORDS[selected_crop]
@@ -298,11 +329,11 @@ def predict_disease(image: Image.Image, model, class_names, selected_crop: str =
                 class_names[allowed_idx[local_best]],
                 float(probs[local_best]) * 100,
                 crop_match,
+                top_class,
             )
 
-    top_idx = int(np.argmax(preds))
     confidence = float(preds[top_idx]) * 100
-    return class_names[top_idx], confidence, 100.0
+    return top_class, confidence, 100.0, top_class
 
 
 def get_groq_client():
@@ -551,7 +582,7 @@ if uploaded_file is not None:
     if st.button(t["diagnose_btn"], type="primary"):
         with st.spinner(t["analyzing"]):
             model, class_names = load_model_and_classes()
-            raw_label, confidence, crop_match = predict_disease(
+            raw_label, confidence, crop_match, top_class = predict_disease(
                 image, model, class_names, selected_crop
             )
             info = get_treatment(raw_label)
@@ -560,6 +591,8 @@ if uploaded_file is not None:
                 "label": prettify_label(raw_label),
                 "confidence": confidence,
                 "crop_match": crop_match,
+                "selected_crop": selected_crop,
+                "top_class": top_class,
                 "info": info,
             }
             st.session_state.chat_history = []
@@ -583,14 +616,33 @@ if st.session_state.diagnosis:
     default_title = info.get("name_hi", d["label"]) if lang == "hi" else d["label"]
     title = (ex or {}).get("title") or default_title
     st.subheader(f"{t['diagnosis']}: {title}")
-    st.progress(min(d["confidence"] / 100, 1.0))
-    st.caption(f"{t['confidence']}: {d['confidence']:.1f}%")
 
-    if SHOW_LOW_CONFIDENCE_WARNING and (
-        d["confidence"] < LOW_CONFIDENCE_THRESHOLD
-        or d.get("crop_match", 100) < CROP_MISMATCH_THRESHOLD
-    ):
-        st.warning(t["low_conf"])
+    # Did the farmer select a crop that the photo does not look like?
+    crop_mismatch = bool(
+        SHOW_CROP_MISMATCH_WARNING
+        and d.get("selected_crop")
+        and d.get("crop_match", 100) < CROP_MISMATCH_THRESHOLD
+    )
+
+    if crop_mismatch:
+        # The percentage would be misleading here (it is only "among the
+        # selected crop's diseases"), so show a clear warning instead.
+        def _crop_name(crop):
+            return CROP_LABELS_HI.get(crop, crop) if lang == "hi" else crop
+
+        detected_crop = crop_of_class(d.get("top_class", ""))
+        st.warning(
+            t["crop_mismatch"].format(
+                selected=_crop_name(d["selected_crop"]),
+                detected=_crop_name(detected_crop) if detected_crop else t["another_crop"],
+            )
+        )
+    else:
+        st.progress(min(d["confidence"] / 100, 1.0))
+        st.caption(f"{t['confidence']}: {d['confidence']:.1f}%")
+
+        if SHOW_LOW_CONFIDENCE_WARNING and d["confidence"] < LOW_CONFIDENCE_THRESHOLD:
+            st.warning(t["low_conf"])
 
     status_text = info.get("status_hi", info["status"]) if lang == "hi" else info["status"]
     kind = status_kind(info["status"])
